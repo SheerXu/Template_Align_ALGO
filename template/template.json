@@ -7,9 +7,9 @@
   "lastTime": "2026-03-26 18:44:46",
   "shapes": [
     {
-      "label": "wuliao_anchor_center",
+      "label": "wuliao",
       "labels": [
-        "wuliao_anchor_center"
+        "wuliao"
       ],
       "shape_type": "polygon",
       "image_name": "A178-ICT_L_工位1-1_45749_{F481D2EE-84BD-41E5-8236-35C292179685}_#_底部点位2_#_70_9_20260323153256.png",
@@ -1949,7 +1949,7 @@
       },
       "recommends": [
         [
-          "wuliao_anchor_center",
+          "wuliao",
           1.0
         ]
       ],
@@ -2040,7 +2040,7 @@
           1.0
         ],
         [
-          "wuliao_anchor_center",
+          "wuliao",
           0.0
         ]
       ],
@@ -2250,7 +2250,7 @@
           0.9338
         ],
         [
-          "wuliao_anchor_center",
+          "wuliao",
           0.0662
         ]
       ],

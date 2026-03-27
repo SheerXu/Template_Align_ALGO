@@ -153,6 +153,104 @@ def _angular_distance(a1, a2):
     return min(d, 2 * np.pi - d)
 
 
+def _extract_uniform_scale(H):
+    """从 2x2 线性部分提取等效均匀缩放"""
+    A = H[:2, :2]
+    det = float(np.linalg.det(A))
+    return np.sqrt(max(abs(det), 1e-12))
+
+
+def _estimate_circle_stats(pts, radius_percentile=70.0):
+    """
+    为近圆形轮廓估计稳定的圆心和半径。
+    使用平滑后的点集，圆心取均值，半径取较高分位数，
+    以减弱局部 inward notch / coastline 噪声的影响。
+    """
+    center = np.mean(pts, axis=0).astype(np.float64)
+    radii = np.linalg.norm(pts.astype(np.float64) - center[None, :], axis=1)
+    radius = float(np.percentile(radii, radius_percentile))
+    return center, radius
+
+
+def _estimate_reference_center(poly):
+    """
+    从参考轮廓估计稳定圆心。
+    优先用最小外接圆中心，失败时回退到几何矩中心。
+    """
+    pts = coco_polygon_to_points(poly).astype(np.float32)
+    if len(pts) < 3:
+        return np.mean(pts, axis=0).astype(np.float64)
+
+    try:
+        (cx, cy), radius = cv2.minEnclosingCircle(pts.reshape(-1, 1, 2))
+        if np.isfinite(cx) and np.isfinite(cy) and radius > 1e-6:
+            return np.array([cx, cy], dtype=np.float64)
+    except Exception:
+        pass
+
+    cnt = pts.reshape(-1, 1, 2)
+    m = cv2.moments(cnt)
+    denom = abs(m["m00"]) + 1e-12
+    return np.array([m["m10"] / denom, m["m01"] / denom], dtype=np.float64)
+
+
+def _apply_H_to_points(points, H):
+    """对 (N,2) 点集应用 3x3 变换"""
+    warped = cv2.perspectiveTransform(
+        np.asarray(points, dtype=np.float64).reshape(-1, 1, 2), H
+    ).reshape(-1, 2)
+    return warped
+
+
+def _build_radial_profile(pts, center, n_bins=360, radius_percentile=80.0):
+    """构建 r(theta) 轮廓谱，用于圆环形状的相位对齐。"""
+    vec = pts.astype(np.float64) - np.asarray(center, dtype=np.float64)[None, :]
+    angles = np.mod(np.arctan2(vec[:, 1], vec[:, 0]), 2.0 * np.pi)
+    radii = np.linalg.norm(vec, axis=1)
+
+    bins = np.floor(angles / (2.0 * np.pi) * n_bins).astype(np.int32)
+    bins = np.clip(bins, 0, n_bins - 1)
+
+    profile = np.full(n_bins, np.nan, dtype=np.float64)
+    for b in range(n_bins):
+        vals = radii[bins == b]
+        if len(vals) > 0:
+            profile[b] = float(np.percentile(vals, radius_percentile))
+
+    # 环形线性插值填补缺失
+    valid = ~np.isnan(profile)
+    if not np.any(valid):
+        return np.ones(n_bins, dtype=np.float64)
+    idx = np.arange(n_bins)
+    profile = np.interp(idx, idx[valid], profile[valid])
+    return profile
+
+
+def _estimate_rotation_scale_by_profile(pts_from, pts_to, center_from, center_to, n_bins=360):
+    """
+    通过径向谱循环相关估计旋转，并通过谱均值比估计尺度。
+    该方法不依赖局部锯齿边界点对应，适合不稳定圆环轮廓。
+    """
+    prof_from = _build_radial_profile(pts_from, center_from, n_bins=n_bins)
+    prof_to = _build_radial_profile(pts_to, center_to, n_bins=n_bins)
+
+    # 去直流分量避免半径绝对值主导
+    a = prof_from - np.mean(prof_from)
+    b = prof_to - np.mean(prof_to)
+
+    best_shift = 0
+    best_score = -1e18
+    for shift in range(n_bins):
+        s = float(np.dot(a, np.roll(b, -shift)))
+        if s > best_score:
+            best_score = s
+            best_shift = shift
+
+    angle = 2.0 * np.pi * best_shift / n_bins
+    scale = float(np.mean(prof_to) / max(np.mean(prof_from), 1e-12))
+    return angle, scale
+
+
 def _run_icp(H_init, pts_from, pts_to, n_iterations=20, use_similarity=False):
     """
     从初始变换 H_init 出发运行 ICP，返回 (best_H, best_chamfer, n_iters)。
@@ -246,8 +344,15 @@ def _containment_ratio(region_pts, container_contour):
     return inside / max(len(region_pts), 1)
 
 
-def register_polygons(poly_from, poly_to, n_samples=200, icp_iterations=20,
-                      prior_transforms=None):
+def register_polygons(
+    poly_from,
+    poly_to,
+    n_samples=200,
+    icp_iterations=20,
+    prior_transforms=None,
+    center_hint_from=None,
+    center_hint_to=None,
+):
     """
     基于图像矩 + ICP 精化的多边形配准。
 
@@ -303,6 +408,22 @@ def register_polygons(poly_from, poly_to, n_samples=200, icp_iterations=20,
         pts_from_icp = pts_from
         pts_to_icp = pts_to
 
+    circle_from_center = None
+    circle_to_center = None
+    circle_from_radius = None
+    circle_to_radius = None
+    if is_circular:
+        circle_from_center, circle_from_radius = _estimate_circle_stats(pts_from_icp)
+        circle_to_center, circle_to_radius = _estimate_circle_stats(pts_to_icp)
+        if center_hint_from is not None:
+            circle_from_center = np.asarray(center_hint_from, dtype=np.float64)
+        if center_hint_to is not None:
+            circle_to_center = np.asarray(center_hint_to, dtype=np.float64)
+        print(
+            f"  [圆统计] r_from={circle_from_radius:.2f}  r_to={circle_to_radius:.2f}  "
+            f"scale_circle={circle_to_radius / max(circle_from_radius, 1e-12):.4f}"
+        )
+
     # --- 步骤2: 构建候选初始变换 ---
     candidates = []
 
@@ -321,10 +442,52 @@ def register_polygons(poly_from, poly_to, n_samples=200, icp_iterations=20,
                                      scale, angle)
             candidates.append(H)
 
+    # 近圆形 + 参考圆心: 用径向谱相位对齐生成更稳的旋转候选
+    if is_circular and circle_from_center is not None and circle_to_center is not None:
+        prof_angle, prof_scale = _estimate_rotation_scale_by_profile(
+            pts_from_icp,
+            pts_to_icp,
+            circle_from_center,
+            circle_to_center,
+            n_bins=360,
+        )
+        for delta_deg in [-4.0, -2.0, 0.0, 2.0, 4.0]:
+            angle = prof_angle + np.deg2rad(delta_deg)
+            H_prof = _build_similarity_H(
+                circle_from_center[0],
+                circle_from_center[1],
+                circle_to_center[0],
+                circle_to_center[1],
+                prof_scale,
+                angle,
+            )
+            candidates.append(H_prof)
+        print(
+            f"  [径向谱候选] angle={np.degrees(prof_angle):.1f}°  scale={prof_scale:.4f}"
+        )
+
     # 先验变换候选
     if prior_transforms:
         for H_prior in prior_transforms:
             candidates.append(H_prior.copy())
+
+    # 近圆形 + 稳定先验: 使用 qy1 提供旋转，qy2 只提供圆心/半径修正
+    if is_circular and prior_transforms and circle_from_center is not None:
+        H_prior = prior_transforms[0]
+        prior_angle = _extract_rotation_angle(H_prior)
+        prior_scale = _extract_uniform_scale(H_prior)
+        circle_scale = circle_to_radius / max(circle_from_radius, 1e-12)
+        blended_scale = 0.75 * prior_scale + 0.25 * circle_scale
+        H_circle_guided = _build_similarity_H(
+            circle_from_center[0], circle_from_center[1],
+            circle_to_center[0], circle_to_center[1],
+            blended_scale, prior_angle,
+        )
+        candidates.append(H_circle_guided)
+        print(
+            f"  [圆约束先验] prior_scale={prior_scale:.4f}  "
+            f"circle_scale={circle_scale:.4f}  blended={blended_scale:.4f}"
+        )
 
     # --- 步骤3: 预筛选 → top-K → ICP → 选最优 ---
     # 用平滑轮廓做预筛选
@@ -369,9 +532,16 @@ def register_polygons(poly_from, poly_to, n_samples=200, icp_iterations=20,
         # 在 chamfer 10% 容差内的候选里，选角度最接近先验的
         tolerance = max(min_raw * 0.10, 2.0)
         compatible = [(cs, cr, H) for cs, cr, H in icp_results if cr <= min_raw + tolerance]
+        template_center = np.array([[cx_from, cy_from]], dtype=np.float64)
         _, best_chamfer, best_H = min(
             compatible,
-            key=lambda x: _angular_distance(_extract_rotation_angle(x[2]), prior_angle)
+            key=lambda x: (
+                _angular_distance(_extract_rotation_angle(x[2]), prior_angle),
+                np.linalg.norm(
+                    _apply_H_to_points(template_center, x[2])[0] - circle_to_center
+                ) if circle_to_center is not None else 0.0,
+                abs(_extract_uniform_scale(x[2]) - _extract_uniform_scale(prior_transforms[0])),
+            )
         )
         chosen_angle = _extract_rotation_angle(best_H)
         print(f"  [先验加权] prior_angle={np.degrees(prior_angle):.1f}°  "
@@ -422,6 +592,14 @@ def compute_contours_area(contours):
     return float(cv2.contourArea(pts))
 
 
+def compute_coco_polygon_area(coco_poly):
+    """计算 COCO flat 多边形面积"""
+    pts = coco_polygon_to_points(coco_poly).astype(np.float32)
+    if len(pts) < 3:
+        return 0.0
+    return float(cv2.contourArea(pts.reshape(-1, 1, 2)))
+
+
 # ========== 主方法：基于模板区域关系的仿射配准 ==========
 
 def align_regions_by_template(
@@ -453,12 +631,18 @@ def align_regions_by_template(
     with open(input_path, "r", encoding="utf-8") as f:
         input_data = json.load(f)
 
-    # 2. 构建模板 shape 字典 {label: points(COCO flat)}
+    # 2. 构建模板 shape 字典 {label: points(COCO flat)}（同 label 取面积最大的）
     template_shapes = {}
     for shape in template["shapes"]:
         label = shape["label"]
         coco = template_points_to_coco(shape["points"])
-        template_shapes[label] = coco
+        if label not in template_shapes:
+            template_shapes[label] = coco
+        else:
+            existing_area = compute_coco_polygon_area(template_shapes[label])
+            current_area = compute_coco_polygon_area(coco)
+            if current_area > existing_area:
+                template_shapes[label] = coco
 
     # 3. 构建 input defect 字典 {label: defect}（同 label 取面积最大的）
     input_defects = {}
@@ -472,6 +656,19 @@ def align_regions_by_template(
             current_area = defect.get("contours_area", 0)
             if current_area > existing_area:
                 input_defects[label] = defect
+
+    input_wuliao_center = None
+    if "wuliao" in input_defects:
+        input_wuliao_coco = input_contours_to_coco(input_defects["wuliao"]["contours"])
+        input_wuliao_center = _estimate_reference_center(input_wuliao_coco)
+        print(
+            "[参考圆心] 使用 input.wuliao: "
+            f"center=({input_wuliao_center[0]:.2f},{input_wuliao_center[1]:.2f})"
+        )
+
+    template_wuliao_center = None
+    if "wuliao" in template_shapes:
+        template_wuliao_center = _estimate_reference_center(template_shapes["wuliao"])
 
     # 4. 对每个映射关系执行配准和变换
     appended = []
@@ -492,9 +689,17 @@ def align_regions_by_template(
 
         # 计算单应性: template_src -> input_src
         print(f"\n[配准] {src_label}: template -> input")
+        center_hint_from = None
+        center_hint_to = None
+        if src_label == "suliao_qy2" and template_wuliao_center is not None and input_wuliao_center is not None:
+            center_hint_from = template_wuliao_center
+            center_hint_to = input_wuliao_center
+
         H, info = register_polygons(
             tmpl_src_coco, input_src_coco, n_samples=n_samples,
             prior_transforms=computed_transforms if computed_transforms else None,
+            center_hint_from=center_hint_from,
+            center_hint_to=center_hint_to,
         )
 
         if H is None:
@@ -524,8 +729,9 @@ def align_regions_by_template(
                 continue
 
             tmpl_tgt_coco = template_shapes[tgt_label]
-            # 应用 H 把模板目标区域变换到 input 坐标系
+            # 统一使用改进后的配准矩阵 H 映射关联区域
             warped_coco = apply_H_to_coco_polygon(tmpl_tgt_coco, H)
+
             warped_pts = coco_polygon_to_points(warped_coco)
 
             # Containment 验证: 检查变换后的目标区域是否在源轮廓内
